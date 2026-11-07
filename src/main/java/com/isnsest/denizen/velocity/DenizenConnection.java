@@ -11,18 +11,23 @@ import io.netty.channel.ChannelHandlerContext;
 import io.netty.channel.ChannelInboundHandlerAdapter;
 
 import java.net.InetAddress;
-import java.util.HashMap;
+import java.util.Set;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class DenizenConnection extends ChannelInboundHandlerAdapter {
 
-    public RegisteredServer thisServer;
-    public HashMap<Long, CompletableFuture<ServerPing>> proxyPingWaiters = new HashMap<>();
+    public static final Set<Integer> PRE_IDENTIFY_PACKETS = Set.of(1, MyInfoPacketIn.PACKET_ID, 12, 16);
+    public static final int MAX_PACKET_SIZE = 4 * 1024 * 1024;
+
+    public volatile RegisteredServer thisServer;
+    public final ConcurrentHashMap<Long, CompletableFuture<ServerPing>> proxyPingWaiters = new ConcurrentHashMap<>();
 
     public Channel channel;
     public InetAddress serverAddress;
     public String connectionName;
-    public boolean isValid = false;
+    public volatile boolean isValid = false;
 
     public ByteBuf packetBuffer;
     public int waitingLength;
@@ -30,14 +35,15 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
     public int serverPort;
 
     public Stage currentStage = Stage.AWAIT_HEADER;
-    public long lastPacketReceived = 0;
+    public volatile long lastPacketReceived = 0;
+    public final long connectedAt = System.currentTimeMillis();
     private boolean handshakeFound = false;
 
-    public boolean controlsProxyPing = false;
-    public boolean controlsProxyCommand = false;
-    public long proxyPingId = 1;
+    public volatile boolean controlsProxyPing = false;
+    public volatile boolean controlsProxyCommand = false;
+    public final AtomicLong proxyPingId = new AtomicLong(1);
 
-    public HashMap<Long, ProxyPingEvent> proxyEventMap = new HashMap<>();
+    public final ConcurrentHashMap<Long, ProxyPingEvent> proxyEventMap = new ConcurrentHashMap<>();
 
     public enum Stage { AWAIT_HEADER, AWAIT_DATA }
 
@@ -68,41 +74,41 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
         }
     }
 
-    public synchronized void sendPacket(PacketOut packet) {
+    public synchronized boolean sendPacket(PacketOut packet) {
+        if (channel == null || !channel.isActive()) return false;
+        ByteBuf buf = channel.alloc().buffer();
         try {
-            if (channel == null || !channel.isActive()) return;
-            ByteBuf buf = channel.alloc().buffer();
+            buf.writeInt(0);
+            buf.writeInt(packet.getPacketId());
             packet.writeTo(buf);
-            ByteBuf header = channel.alloc().buffer();
-            header.writeInt(buf.writerIndex());
-            header.writeInt(packet.getPacketId());
-            channel.writeAndFlush(header);
-            channel.writeAndFlush(buf);
-        } catch (Exception ignored) {}
+            buf.setInt(0, buf.writerIndex() - 8);
+        } catch (Exception e) {
+            buf.release();
+            DenizenVelocity.instance.logger.warn("Could not write packet " + packet.getClass().getSimpleName() + " for " + connectionName, e);
+            return false;
+        }
+        channel.writeAndFlush(buf);
+        return true;
     }
 
     public void broadcastIdentity() {
         DenizenVelocity.instance.server.getScheduler().buildTask(DenizenVelocity.instance, () -> {
-            if (thisServer != null) {
-                DenizenVelocity.instance.broadcastPacket(new AddServerPacketOut(thisServer.getServerInfo().getName()));
+            RegisteredServer server = thisServer;
+            if (server != null) {
+                DenizenVelocity.instance.broadcastPacket(new AddServerPacketOut(server.getServerInfo().getName()));
             }
         }).schedule();
     }
 
     public void broadcastRemoval() {
         DenizenVelocity.instance.server.getScheduler().buildTask(DenizenVelocity.instance, () -> {
-            if (thisServer != null) {
-                DenizenVelocity.instance.broadcastPacket(new RemoveServerPacketOut(thisServer.getServerInfo().getName()));
-            }
+            RegisteredServer server = thisServer;
+            if (server == null) return;
+            String name = server.getServerInfo().getName();
+            DenizenConnection current = DenizenVelocity.instance.getConnectionByName(name);
+            if (current != null && current != this) return;
+            DenizenVelocity.instance.broadcastPacket(new RemoveServerPacketOut(name));
         }).schedule();
-    }
-
-    public void reallocateBuf(ChannelHandlerContext ctx) {
-        if (packetBuffer == null) return;
-        ByteBuf newBuf = ctx.alloc().buffer(packetBuffer.readableBytes() + 32);
-        newBuf.writeBytes(packetBuffer);
-        packetBuffer.release();
-        packetBuffer = newBuf;
     }
 
     @Override
@@ -113,6 +119,7 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
 
     @Override
     public void handlerRemoved(ChannelHandlerContext ctx) {
+        isValid = false;
         if (packetBuffer != null) {
             packetBuffer.release();
             packetBuffer = null;
@@ -120,18 +127,24 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
         DenizenVelocity.instance.removeConnection(this);
         broadcastRemoval();
         proxyEventMap.clear();
+        for (CompletableFuture<ServerPing> future : proxyPingWaiters.values()) {
+            future.cancel(false);
+        }
         proxyPingWaiters.clear();
     }
 
     @Override
     public void channelRead(ChannelHandlerContext ctx, Object msg) {
         lastPacketReceived = System.currentTimeMillis();
+        ByteBuf m = (ByteBuf) msg;
         try {
-            ByteBuf m = (ByteBuf) msg;
+            if (!isValid) return;
             if (packetBuffer == null) packetBuffer = ctx.alloc().buffer(32);
             packetBuffer.writeBytes(m);
+        } finally {
             m.release();
-
+        }
+        try {
             if (!handshakeFound) {
                 while (packetBuffer.readableBytes() >= 8) {
                     packetBuffer.markReaderIndex();
@@ -147,32 +160,38 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
                     }
                 }
                 if (!handshakeFound) {
-                    reallocateBuf(ctx);
+                    packetBuffer.discardSomeReadBytes();
                     return;
                 }
             }
 
-            while (true) {
+            while (isValid) {
                 if (currentStage == Stage.AWAIT_HEADER) {
                     if (packetBuffer.readableBytes() < 8) break;
                     waitingLength = packetBuffer.readInt();
                     packetId = packetBuffer.readInt();
+                    if (waitingLength < 0 || waitingLength > MAX_PACKET_SIZE) {
+                        fail("Invalid packet length " + waitingLength + " (packet id " + packetId + ")");
+                        return;
+                    }
+                    if (thisServer == null && !PRE_IDENTIFY_PACKETS.contains(packetId)) {
+                        fail("Packet " + packetId + " sent before MyInfo");
+                        return;
+                    }
                     currentStage = Stage.AWAIT_DATA;
                 } else {
                     if (packetBuffer.readableBytes() < waitingLength) break;
 
+                    ByteBuf data = packetBuffer.readSlice(waitingLength);
+                    currentStage = Stage.AWAIT_HEADER;
                     PacketIn packet = DenizenVelocity.instance.packets.get(packetId);
                     if (packet != null) {
-                        packet.process(this, packetBuffer);
-                    } else {
-                        packetBuffer.skipBytes(waitingLength);
+                        packet.process(this, data);
                     }
-
-                    currentStage = Stage.AWAIT_HEADER;
                 }
             }
 
-            reallocateBuf(ctx);
+            if (packetBuffer != null) packetBuffer.discardSomeReadBytes();
 
         } catch (Exception e) {
             DenizenVelocity.instance.logger.error("Read error for " + connectionName, e);

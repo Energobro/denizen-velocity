@@ -10,8 +10,8 @@ public class NettyExceptionHandler extends ChannelDuplexHandler {
 
     @Override
     public void exceptionCaught(ChannelHandlerContext ctx, Throwable cause) {
-        DenizenVelocity.instance.logger.info("Connection " + connection.connectionName + " caught an exception");
-        cause.printStackTrace();
+        DenizenVelocity.instance.logger.warn("Connection " + connection.connectionName + " caught an exception", cause);
+        connection.fail("Exception: " + cause.getMessage());
     }
 
     @Override

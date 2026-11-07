@@ -19,6 +19,9 @@ public class MyInfoPacketIn extends PacketIn {
 
     @Override
     public void process(DenizenConnection connection, ByteBuf data) {
+        if (connection.thisServer != null) {
+            return;
+        }
         if (data.readableBytes() < 4) {
             connection.fail("Invalid MyInfoPacket (bytes available: " + data.readableBytes() + ")");
             return;

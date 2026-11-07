@@ -33,6 +33,10 @@ public class ProxyPingResultPacketIn extends PacketIn {
             return;
         }
 
+        if (data.readableBytes() < 4) {
+            connection.fail("Invalid ProxyPingResultPacket (no playerListCount)");
+            return;
+        }
         int playerListCount = data.readInt();
         if (playerListCount < -1 || playerListCount > 5000) {
             connection.fail("Invalid ProxyPingResultPacket (playerListCount requested: " + playerListCount + ")");
@@ -43,7 +47,11 @@ public class ProxyPingResultPacketIn extends PacketIn {
         if (playerListCount != -1) {
             for (int i = 0; i < playerListCount; i++) {
                 String name = readString(connection, data, "name");
-                if (name == null) break;
+                if (name == null) return;
+                if (data.readableBytes() < 16) {
+                    connection.fail("Invalid ProxyPingResultPacket (player uuid)");
+                    return;
+                }
 
                 long idMost = data.readLong();
                 long idLeast = data.readLong();

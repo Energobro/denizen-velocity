@@ -1,5 +1,6 @@
 package com.isnsest.denizen.velocity;
 
+import org.slf4j.Logger;
 import org.yaml.snakeyaml.DumperOptions;
 import org.yaml.snakeyaml.Yaml;
 
@@ -14,9 +15,11 @@ import java.util.Map;
 public class YamlConfig {
 
     private final Path file;
+    private final Logger logger;
     private int port = 25565;
 
-    public YamlConfig(Path dataFolder) {
+    public YamlConfig(Path dataFolder, Logger logger) {
+        this.logger = logger;
         if (dataFolder == null) {
             throw new IllegalArgumentException("Data folder is null!");
         }
@@ -40,6 +43,7 @@ public class YamlConfig {
         Map<String, Object> data = new HashMap<>();
 
         if (Files.exists(file)) {
+            boolean broken = false;
             try (InputStream in = Files.newInputStream(file)) {
                 Object loaded = yaml.load(in);
                 if (loaded instanceof Map<?, ?> map) {
@@ -49,12 +53,21 @@ public class YamlConfig {
                     } else if (p instanceof String) {
                         try {
                             port = Integer.parseInt((String) p);
-                        } catch (NumberFormatException ignored) {}
+                        } catch (NumberFormatException e) {
+                            broken = true;
+                        }
                     }
+                } else if (loaded != null) {
+                    broken = true;
                 }
-            } catch (IOException e) {
-                e.printStackTrace();
-            } catch (ClassCastException ignored) {}
+            } catch (Exception e) {
+                broken = true;
+            }
+            if (broken) {
+                port = 25565;
+                logger.warn("config.yml is broken, using default port " + port);
+                return;
+            }
         }
 
         data.put("port", port);

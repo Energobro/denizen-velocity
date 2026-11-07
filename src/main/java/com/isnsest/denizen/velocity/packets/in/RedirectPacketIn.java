@@ -24,7 +24,7 @@ public class RedirectPacketIn extends PacketIn {
             return;
         }
         int newPacketLen = data.readInt();
-        if (data.readableBytes() < newPacketLen || newPacketLen < 0) {
+        if (newPacketLen < 0 || data.readableBytes() < newPacketLen + 4) {
             connection.fail("Invalid RedirectPacket (packet bytes requested: " + newPacketLen + ")");
             return;
         }
