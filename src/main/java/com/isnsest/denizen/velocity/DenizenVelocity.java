@@ -1,7 +1,5 @@
 package com.isnsest.denizen.velocity;
 
-import com.isnsest.denizen.velocity.packets.in.*;
-import com.isnsest.denizen.velocity.packets.out.*;
 import com.google.inject.Inject;
 import com.velocitypowered.api.event.EventTask;
 import com.velocitypowered.api.event.Subscribe;
@@ -13,11 +11,11 @@ import com.velocitypowered.api.event.proxy.ProxyPingEvent;
 import com.velocitypowered.api.event.proxy.ProxyShutdownEvent;
 import com.velocitypowered.api.plugin.Plugin;
 import com.velocitypowered.api.plugin.annotation.DataDirectory;
+import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.server.ServerPing;
 import io.netty.bootstrap.ServerBootstrap;
 import io.netty.channel.Channel;
-import io.netty.channel.ChannelFuture;
 import io.netty.channel.ChannelInitializer;
 import io.netty.channel.EventLoopGroup;
 import io.netty.channel.nio.NioEventLoopGroup;
@@ -28,9 +26,9 @@ import org.slf4j.Logger;
 
 import java.net.InetSocketAddress;
 import java.nio.file.Path;
-import java.util.*;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -38,22 +36,19 @@ import java.util.concurrent.atomic.AtomicInteger;
 @Plugin(id = "denizen-velocity", name = "denizen-velocity", authors = {"isnsest"})
 public class DenizenVelocity {
 
-    public static DenizenVelocity instance;
-    public final ProxyServer server;
-    public final Logger logger;
-    public static Metrics.Factory metricsFactory;
-    public static YamlConfig config;
-
-    private static int DEPENIZEN_PORT = 0;
-
-    private static final long KEEPALIVE_TIMEOUT_MS = 20 * 1000;
-    private static final long IDENTIFY_TIMEOUT_MS = 10 * 1000;
+    private static final long KEEPALIVE_TIMEOUT_MS = 20_000;
+    private static final long IDENTIFY_TIMEOUT_MS = 10_000;
     private static final long PROXY_PING_TIMEOUT_MS = 1500;
     private static final int MAX_PENDING_PINGS = 50;
 
-    public HashMap<Integer, PacketIn> packets = new HashMap<>();
+    static DenizenVelocity instance;
+
+    final ProxyServer server;
+    final Logger logger;
+    private final Metrics.Factory metricsFactory;
+    private final int port;
+
     private final List<DenizenConnection> connections = new CopyOnWriteArrayList<>();
-    public final ConcurrentHashMap<Long, CompletableFuture<String>> proxyCommandWaiters = new ConcurrentHashMap<>();
     private final AtomicInteger pendingPings = new AtomicInteger();
 
     private volatile EventLoopGroup bossGroup;
@@ -61,79 +56,67 @@ public class DenizenVelocity {
     private volatile Channel serverChannel;
 
     @Inject
-    public DenizenVelocity(ProxyServer server,
-                           Logger logger,
-                           @DataDirectory Path dataDir,
-                           Metrics.Factory metricsFactory) {
+    public DenizenVelocity(ProxyServer server, Logger logger, @DataDirectory Path dataDir, Metrics.Factory metricsFactory) {
         this.server = server;
         this.logger = logger;
         this.metricsFactory = metricsFactory;
+        this.port = new YamlConfig(dataDir, logger).getPort();
         instance = this;
-        config = new YamlConfig(dataDir, logger);
-        DEPENIZEN_PORT = config.getPort();
     }
 
-    public void addConnection(DenizenConnection connection) {
+    void addConnection(DenizenConnection connection) {
         connections.add(connection);
     }
 
-    public void removeConnection(DenizenConnection connection) {
+    void removeConnection(DenizenConnection connection) {
         connections.remove(connection);
     }
 
-    public List<DenizenConnection> getConnections() {
+    List<DenizenConnection> getConnections() {
         return connections;
     }
 
-    public DenizenConnection getConnectionByName(String name) {
-        name = name.toLowerCase(Locale.ENGLISH);
-        for (DenizenConnection connection : getConnections()) {
-            if (connection.thisServer != null) {
-                String serverName = connection.thisServer.getServerInfo().getName();
-                if (serverName.toLowerCase(Locale.ENGLISH).equals(name)) {
-                    return connection;
-                }
+    DenizenConnection getConnectionByName(String name) {
+        String wanted = name.toLowerCase(Locale.ENGLISH);
+        for (DenizenConnection connection : connections) {
+            if (connection.thisServer != null
+                    && connection.thisServer.getServerInfo().getName().toLowerCase(Locale.ENGLISH).equals(wanted)) {
+                return connection;
             }
         }
         return null;
     }
 
-    public void registerPackets() {
-        packets.put(1, new KeepAlivePacketIn());
-        packets.put(MyInfoPacketIn.PACKET_ID, new MyInfoPacketIn());
-        packets.put(12, new ControlProxyPingPacketIn());
-        packets.put(13, new ProxyPingResultPacketIn());
-        packets.put(14, new RedirectPacketIn());
-        packets.put(15, new ExecuteCommandPacketIn());
-        packets.put(16, new ControlProxyCommandPacketIn());
-        packets.put(17, new ProxyCommandResultPacketIn());
-        packets.put(18, new ExecutePlayerCommandPacketIn());
+    void broadcastPacket(Outgoing packet) {
+        for (DenizenConnection connection : connections) {
+            if (connection.thisServer != null) {
+                connection.sendPacket(packet);
+            }
+        }
     }
 
     @Subscribe
     public void onProxyInitialization(ProxyInitializeEvent event) {
         logger.info("Loading...");
-        Metrics metrics = metricsFactory.make(this, 28531);
-        registerPackets();
+        metricsFactory.make(this, 28531);
         startServer();
+        server.getScheduler().buildTask(this, this::checkConnections).repeat(1, TimeUnit.SECONDS).schedule();
+    }
 
-        server.getScheduler().buildTask(this, () -> {
-            long curTime = System.currentTimeMillis();
-            KeepAlivePacketOut packet = new KeepAlivePacketOut();
-            for (DenizenConnection connection : getConnections()) {
-                if (connection.thisServer == null) {
-                    if (curTime > connection.connectedAt + IDENTIFY_TIMEOUT_MS) {
-                        connection.fail("No MyInfo within " + IDENTIFY_TIMEOUT_MS / 1000 + " seconds.");
-                    }
-                    continue;
+    private void checkConnections() {
+        long now = System.currentTimeMillis();
+        Outgoing keepAlive = new Outgoing.KeepAlive();
+        for (DenizenConnection connection : connections) {
+            if (connection.thisServer == null) {
+                if (now > connection.connectedAt + IDENTIFY_TIMEOUT_MS) {
+                    connection.fail("No MyInfo within " + IDENTIFY_TIMEOUT_MS / 1000 + " seconds.");
                 }
-                if (curTime > connection.lastPacketReceived + KEEPALIVE_TIMEOUT_MS) {
-                    connection.fail("Connection time out.");
-                } else {
-                    connection.sendPacket(packet);
-                }
+            } else if (now > connection.lastPacketReceived + KEEPALIVE_TIMEOUT_MS) {
+                connection.fail("Connection time out.");
+            } else {
+                connection.sendPacket(keepAlive);
             }
-        }).repeat(1, TimeUnit.SECONDS).schedule();
+        }
     }
 
     @Subscribe
@@ -148,25 +131,20 @@ public class DenizenVelocity {
             bossGroup = new NioEventLoopGroup(1);
             workerGroup = new NioEventLoopGroup();
             try {
-                ServerBootstrap b = new ServerBootstrap();
-                b.group(bossGroup, workerGroup)
+                serverChannel = new ServerBootstrap()
+                        .group(bossGroup, workerGroup)
                         .channel(NioServerSocketChannel.class)
                         .childHandler(new ChannelInitializer<SocketChannel>() {
                             @Override
-                            public void initChannel(SocketChannel ch) {
-                                InetSocketAddress remoteAddress = ch.remoteAddress();
-
-                                DenizenConnection depenConnection = new DenizenConnection();
-                                depenConnection.build(ch, remoteAddress.getAddress());
+                            public void initChannel(SocketChannel channel) {
+                                channel.pipeline().addLast(new DenizenConnection(channel));
                             }
-                        });
-
-                ChannelFuture f = b.bind(DEPENIZEN_PORT).sync();
-                serverChannel = f.channel();
-                logger.info("Server started on port " + DEPENIZEN_PORT);
-                f.channel().closeFuture().sync();
+                        })
+                        .bind(port).sync().channel();
+                logger.info("Server started on port " + port);
+                serverChannel.closeFuture().sync();
             } catch (Exception e) {
-                logger.error("Could not bind port " + DEPENIZEN_PORT + ". Is it already in use?", e);
+                logger.error("Could not bind port " + port + ". Is it already in use?", e);
                 bossGroup.shutdownGracefully();
                 workerGroup.shutdownGracefully();
             }
@@ -175,82 +153,64 @@ public class DenizenVelocity {
 
     @Subscribe
     public void onPlayerJoin(PostLoginEvent event) {
-        PlayerJoinPacketOut packet = new PlayerJoinPacketOut();
-        packet.name = event.getPlayer().getUsername();
-        packet.uuid = event.getPlayer().getUniqueId();
-        packet.ip = event.getPlayer().getRemoteAddress().toString();
-        event.getPlayer().getVirtualHost().ifPresent(host -> packet.host = host.getHostString());
-        broadcastPacket(packet);
+        Player player = event.getPlayer();
+        String host = player.getVirtualHost().map(InetSocketAddress::getHostString).orElse(null);
+        broadcastPacket(new Outgoing.PlayerJoin(player.getUniqueId(), player.getUsername(), player.getRemoteAddress().toString(), host));
     }
 
     @Subscribe
     public void onPlayerQuit(DisconnectEvent event) {
-        if (event.getLoginStatus() != DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN) return;
-        PlayerQuitPacketOut packet = new PlayerQuitPacketOut();
-        packet.name = event.getPlayer().getUsername();
-        packet.uuid = event.getPlayer().getUniqueId();
-        packet.ip = event.getPlayer().getRemoteAddress().toString();
-        broadcastPacket(packet);
+        if (event.getLoginStatus() != DisconnectEvent.LoginStatus.SUCCESSFUL_LOGIN) {
+            return;
+        }
+        Player player = event.getPlayer();
+        broadcastPacket(new Outgoing.PlayerQuit(player.getUniqueId(), player.getUsername(), player.getRemoteAddress().toString()));
     }
 
     @Subscribe
     public void onServerSwitch(ServerConnectedEvent event) {
-        PlayerSwitchServerPacketOut packet = new PlayerSwitchServerPacketOut();
-        packet.name = event.getPlayer().getUsername();
-        packet.uuid = event.getPlayer().getUniqueId();
-        packet.newServer = event.getServer().getServerInfo().getName();
-        broadcastPacket(packet);
+        Player player = event.getPlayer();
+        broadcastPacket(new Outgoing.PlayerSwitchServer(player.getUniqueId(), player.getUsername(), event.getServer().getServerInfo().getName()));
     }
 
     @Subscribe
     public EventTask onProxyPing(ProxyPingEvent event) {
-        for (DenizenConnection connection : getConnections()) {
-            if (connection.controlsProxyPing && connection.isValid) {
-                if (pendingPings.incrementAndGet() > MAX_PENDING_PINGS) {
-                    pendingPings.decrementAndGet();
-                    return null;
-                }
-                long id = connection.proxyPingId.getAndIncrement();
-
-                CompletableFuture<ProxyPingResultPacketIn.Result> future = new CompletableFuture<>();
-                connection.proxyPingWaiters.put(id, future);
-
-                ServerPing currentPing = event.getPing();
-                ProxyPingPacketOut packet = new ProxyPingPacketOut();
-                packet.id = id;
-                packet.address = event.getConnection().getRemoteAddress().toString();
-
-                packet.currentPlayers = currentPing.getPlayers().isPresent() ? currentPing.getPlayers().get().getOnline() : 0;
-                packet.maxPlayers = currentPing.getPlayers().isPresent() ? currentPing.getPlayers().get().getMax() : 0;
-                packet.motd = LegacyComponentSerializer.legacySection().serialize(currentPing.getDescriptionComponent());
-                packet.protocol = currentPing.getVersion().getProtocol();
-                packet.version = currentPing.getVersion().getName();
-
-                if (!connection.sendPacket(packet)) {
-                    connection.proxyPingWaiters.remove(id);
-                    pendingPings.decrementAndGet();
-                    return null;
-                }
-
-                CompletableFuture<Void> done = future.orTimeout(PROXY_PING_TIMEOUT_MS, TimeUnit.MILLISECONDS).handle((denizenResult, error) -> {
-                    connection.proxyPingWaiters.remove(id);
-                    pendingPings.decrementAndGet();
-                    if (denizenResult == null) return null;
-
-                    event.setPing(denizenResult.applyTo(currentPing));
-                    return null;
-                });
-                return EventTask.resumeWhenComplete(done);
-            }
+        DenizenConnection connection = connections.stream()
+                .filter(c -> c.controlsProxyPing && c.isValid)
+                .findFirst().orElse(null);
+        if (connection == null) {
+            return null;
         }
-        return null;
-    }
-
-    public void broadcastPacket(PacketOut packet) {
-        for (DenizenConnection connection : getConnections()) {
-            if (connection.thisServer != null) {
-                connection.sendPacket(packet);
-            }
+        if (pendingPings.incrementAndGet() > MAX_PENDING_PINGS) {
+            pendingPings.decrementAndGet();
+            return null;
         }
+
+        long id = connection.proxyPingId.getAndIncrement();
+        CompletableFuture<Incoming.PingResult> future = new CompletableFuture<>();
+        connection.proxyPingWaiters.put(id, future);
+
+        ServerPing ping = event.getPing();
+        int online = ping.getPlayers().map(ServerPing.Players::getOnline).orElse(0);
+        int max = ping.getPlayers().map(ServerPing.Players::getMax).orElse(0);
+        String motd = LegacyComponentSerializer.legacySection().serialize(ping.getDescriptionComponent());
+        Outgoing packet = new Outgoing.ProxyPing(id, event.getConnection().getRemoteAddress().toString(),
+                online, max, motd, ping.getVersion().getProtocol(), ping.getVersion().getName());
+
+        if (!connection.sendPacket(packet)) {
+            connection.proxyPingWaiters.remove(id);
+            pendingPings.decrementAndGet();
+            return null;
+        }
+
+        CompletableFuture<Void> done = future.orTimeout(PROXY_PING_TIMEOUT_MS, TimeUnit.MILLISECONDS).handle((result, error) -> {
+            connection.proxyPingWaiters.remove(id);
+            pendingPings.decrementAndGet();
+            if (result != null) {
+                event.setPing(result.applyTo(ping));
+            }
+            return null;
+        });
+        return EventTask.resumeWhenComplete(done);
     }
 }
