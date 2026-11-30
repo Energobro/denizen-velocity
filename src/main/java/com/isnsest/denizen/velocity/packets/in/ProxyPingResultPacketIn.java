@@ -43,8 +43,8 @@ public class ProxyPingResultPacketIn extends PacketIn {
             return;
         }
 
-        List<ServerPing.SamplePlayer> playerInfo = new ArrayList<>();
-        if (playerListCount != -1) {
+        List<ServerPing.SamplePlayer> playerInfo = playerListCount == -1 ? null : new ArrayList<>(playerListCount);
+        if (playerInfo != null) {
             for (int i = 0; i < playerListCount; i++) {
                 String name = readString(connection, data, "name");
                 if (name == null) return;
@@ -61,18 +61,27 @@ public class ProxyPingResultPacketIn extends PacketIn {
             }
         }
 
-        CompletableFuture<ServerPing> future = connection.proxyPingWaiters.remove(id);
-
+        CompletableFuture<Result> future = connection.proxyPingWaiters.remove(id);
         if (future != null) {
-            ServerPing.Builder builder = ServerPing.builder();
+            future.complete(new Result(maxPlayers, version, motd, playerInfo));
+        }
+    }
 
-            builder.version(new ServerPing.Version(763, version));
-            builder.description(LegacyComponentSerializer.legacySection().deserialize(motd));
+    public record Result(int maxPlayers, String version, String motd, List<ServerPing.SamplePlayer> samplePlayers) {
+
+        public ServerPing applyTo(ServerPing original) {
+            ServerPing.Builder builder = original.asBuilder();
             builder.maximumPlayers(maxPlayers);
-            builder.onlinePlayers(playerInfo.size());
-            builder.samplePlayers(playerInfo.toArray(new ServerPing.SamplePlayer[0]));
-
-            future.complete(builder.build());
+            LegacyComponentSerializer legacy = LegacyComponentSerializer.legacySection();
+            if (!motd.equals(legacy.serialize(original.getDescriptionComponent()))) {
+                builder.description(legacy.deserialize(motd));
+            }
+            if (samplePlayers != null) {
+                builder.clearSamplePlayers();
+                builder.samplePlayers(samplePlayers);
+            }
+            builder.version(new ServerPing.Version(original.getVersion().getProtocol(), version));
+            return builder.build();
         }
     }
 }

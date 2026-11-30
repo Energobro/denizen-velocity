@@ -4,7 +4,6 @@ import com.isnsest.denizen.velocity.packets.in.*;
 import com.isnsest.denizen.velocity.packets.out.*;
 import com.velocitypowered.api.event.proxy.ProxyPingEvent;
 import com.velocitypowered.api.proxy.server.RegisteredServer;
-import com.velocitypowered.api.proxy.server.ServerPing;
 import io.netty.buffer.ByteBuf;
 import io.netty.channel.Channel;
 import io.netty.channel.ChannelHandlerContext;
@@ -22,7 +21,7 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
     public static final int MAX_PACKET_SIZE = 4 * 1024 * 1024;
 
     public volatile RegisteredServer thisServer;
-    public final ConcurrentHashMap<Long, CompletableFuture<ServerPing>> proxyPingWaiters = new ConcurrentHashMap<>();
+    public final ConcurrentHashMap<Long, CompletableFuture<ProxyPingResultPacketIn.Result>> proxyPingWaiters = new ConcurrentHashMap<>();
 
     public Channel channel;
     public InetAddress serverAddress;
@@ -127,7 +126,7 @@ public class DenizenConnection extends ChannelInboundHandlerAdapter {
         DenizenVelocity.instance.removeConnection(this);
         broadcastRemoval();
         proxyEventMap.clear();
-        for (CompletableFuture<ServerPing> future : proxyPingWaiters.values()) {
+        for (CompletableFuture<ProxyPingResultPacketIn.Result> future : proxyPingWaiters.values()) {
             future.cancel(false);
         }
         proxyPingWaiters.clear();

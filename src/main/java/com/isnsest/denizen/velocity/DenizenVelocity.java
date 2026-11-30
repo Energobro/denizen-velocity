@@ -212,7 +212,7 @@ public class DenizenVelocity {
                 }
                 long id = connection.proxyPingId.getAndIncrement();
 
-                CompletableFuture<ServerPing> future = new CompletableFuture<>();
+                CompletableFuture<ProxyPingResultPacketIn.Result> future = new CompletableFuture<>();
                 connection.proxyPingWaiters.put(id, future);
 
                 ServerPing currentPing = event.getPing();
@@ -232,21 +232,12 @@ public class DenizenVelocity {
                     return null;
                 }
 
-                CompletableFuture<Void> done = future.orTimeout(PROXY_PING_TIMEOUT_MS, TimeUnit.MILLISECONDS).handle((denizenPing, error) -> {
+                CompletableFuture<Void> done = future.orTimeout(PROXY_PING_TIMEOUT_MS, TimeUnit.MILLISECONDS).handle((denizenResult, error) -> {
                     connection.proxyPingWaiters.remove(id);
                     pendingPings.decrementAndGet();
-                    if (denizenPing == null) return null;
+                    if (denizenResult == null) return null;
 
-                    ServerPing.Version finalVersion = new ServerPing.Version(
-                            currentPing.getVersion().getProtocol(),
-                            denizenPing.getVersion().getName()
-                    );
-
-                    ServerPing.Builder finalPing = denizenPing.asBuilder();
-                    finalPing.version(finalVersion);
-                    currentPing.getFavicon().ifPresent(finalPing::favicon);
-
-                    event.setPing(finalPing.build());
+                    event.setPing(denizenResult.applyTo(currentPing));
                     return null;
                 });
                 return EventTask.resumeWhenComplete(done);
