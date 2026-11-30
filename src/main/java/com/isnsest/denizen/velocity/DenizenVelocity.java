@@ -35,7 +35,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
-@Plugin(id = "denizen-velocity", name = "denizen-velocity", version = "1.2.1", authors = {"isnsest"})
+@Plugin(id = "denizen-velocity", name = "denizen-velocity", authors = {"isnsest"})
 public class DenizenVelocity {
 
     public static DenizenVelocity instance;

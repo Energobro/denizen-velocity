@@ -1,8 +1,8 @@
 {
   "id": "denizen-velocity",
   "name": "denizen-velocity",
-  "version": "1.2.1",
-  "description": "Denizen-Velocity bridge for Velocity",
+  "version": "${version}",
+  "description": "${description}",
   "authors": [
     "isnsest"
   ],
